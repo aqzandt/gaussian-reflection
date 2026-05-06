@@ -17,3 +17,7 @@ with
     : stream(s), is_small_pool(small_), total_size(sz) {}`
 
 on/near line 105 (note the '_' after small) in `lib\site-packages\torch\include\c10\cuda\CUDACachingAllocator.h`. The issue has to do with a Windows C++ macro replacing small with char, causing it to not compile.
+
+## Run
+
+Create a test scene using `create_test_scene.py`, then run it with `python gsplat/examples/simple_viewer.py --scene_grid 5 --ckpt scene.pt`
