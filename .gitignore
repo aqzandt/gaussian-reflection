@@ -1,1 +1,8 @@
-scene.pt
+.*
+!.gitignore
+old
+convert/data
+convert/__pycache__
+*.blend1
+*.ckpt
+*.pt

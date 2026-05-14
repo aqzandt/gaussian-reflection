@@ -16,8 +16,10 @@ with
 `StreamSegmentSize(cudaStream_t s, bool small_, size_t sz)
     : stream(s), is_small_pool(small_), total_size(sz) {}`
 
-on/near line 105 (note the '_' after small) in `lib\site-packages\torch\include\c10\cuda\CUDACachingAllocator.h`. The issue has to do with a Windows C++ macro replacing small with char, causing it to not compile.
+on/near line 105 (note the '_' after small) in `lib\site-packages\torch\include\c10\cuda\CUDACachingAllocator.h`. The issue has to do with a Windows C++ macro replacing "small" with "char", causing it to not compile.
 
-## Run
+## Test Scene
 
-Create a test scene using `create_test_scene.py`, then run it with `python gsplat/examples/simple_viewer.py --scene_grid 5 --ckpt scene.pt`
+The synthetic scene is create in Blender and exported using the BlenderNeRF addon (<https://github.com/maximeraafat/BlenderNeRF>). This is then converted to COLMAP from convert/convert.py. The COLMAP data can then be trained on in gsplat.
+
+`python simple_trainer.py default --data-dir data/cornell --data-factor 1 --result_dir results/cornell`

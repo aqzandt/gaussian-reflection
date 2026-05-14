@@ -1,14 +1,15 @@
 import json
 import math
-import os
 import struct
+import shutil
 import numpy as np
 from pathlib import Path
 
 # ── config ────────────────────────────────────────────────────────────────────
-TRANSFORMS_JSON = "transforms_train.json"
-POINTS_PLY      = "points3d.ply"
+TRANSFORMS_JSON = "data/transforms_train.json"
+POINTS_PLY      = "data/points3d.ply"
 OUTPUT_DIR      = "colmap_dataset"
+SOURCE_IMAGES_DIR = "data/train"
 IMAGE_W         = 1024
 IMAGE_H         = 1024
 # ─────────────────────────────────────────────────────────────────────────────
@@ -165,6 +166,27 @@ def write_points3d_bin(path, ply_path):
             f.write(struct.pack("<Q", 0))               # num track elements
 
 
+def copy_images_to_colmap_folder(source_dir, destination_dir):
+    """Copy all files from source_dir into the COLMAP images folder."""
+    source_dir = Path(source_dir)
+    destination_dir = Path(destination_dir)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+
+    for existing in destination_dir.iterdir():
+        if existing.is_file() or existing.is_symlink():
+            existing.unlink()
+        elif existing.is_dir():
+            shutil.rmtree(existing)
+
+    copied = 0
+    for image_path in sorted(source_dir.iterdir()):
+        if image_path.is_file():
+            shutil.copy2(image_path, destination_dir / image_path.name)
+            copied += 1
+
+    return copied
+
+
 def main():
     with open(TRANSFORMS_JSON) as f:
         data = json.load(f)
@@ -182,15 +204,17 @@ def main():
     write_cameras_bin(sparse_dir / "cameras.bin", fl_x, fl_y, cx, cy, IMAGE_W, IMAGE_H)
     write_images_bin(sparse_dir / "images.bin", data["frames"])
     write_points3d_bin(sparse_dir / "points3D.bin", POINTS_PLY)
+    copied_images = copy_images_to_colmap_folder(SOURCE_IMAGES_DIR, images_dir)
 
     print(f"Done — COLMAP dataset written to {OUTPUT_DIR}/")
     print(f"  cameras : 1 shared PINHOLE")
     print(f"  images  : {len(data['frames'])} frames")
+    print(f"  copied  : {copied_images} files from {SOURCE_IMAGES_DIR}")
     print(f"  fl_x/y  : {fl_x:.2f}")
     print(f"  cx/cy   : {cx}/{cy}")
     print()
-    print("Now symlink or copy your images into:")
-    print(f"  {OUTPUT_DIR}/images/")
+    print("Images exported to:")
+    print(f"  {images_dir}")
 
 
 if __name__ == "__main__":
