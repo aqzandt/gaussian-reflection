@@ -23,3 +23,14 @@ on/near line 105 (note the '_' after small) in `lib\site-packages\torch\include\
 The synthetic scene is create in Blender and exported using the BlenderNeRF addon (<https://github.com/maximeraafat/BlenderNeRF>). This is then converted to COLMAP from convert/convert.py. The COLMAP data can then be trained on in gsplat.
 
 `python simple_trainer.py default --data-dir data/cornell --data-factor 1 --result_dir results/cornell`
+
+or with 2DGS
+
+`python simple_trainer_2dgs.py --data-dir data/cornell --data-factor 1 --result_dir results/cornell`
+
+The trained scene will be stored inside a .pt file under the directory given as an argument to `result_dir`.
+It can then be viewed using the following command:
+
+`python simple_viewer.py --scene_grid 5 --ckpt results/cornell/ckpts/ckpt_29999_rank0.pt`
+
+`python simple_viewer.py --scene_grid 5 --ckpt ../../add_reflection/ckpt_29999_blueToBlack.pt`

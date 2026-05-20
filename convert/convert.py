@@ -8,7 +8,7 @@ from pathlib import Path
 # ── config ────────────────────────────────────────────────────────────────────
 TRANSFORMS_JSON = "data/transforms_train.json"
 POINTS_PLY      = "data/points3d.ply"
-OUTPUT_DIR      = "colmap_dataset"
+OUTPUT_DIR      = "cornell"
 SOURCE_IMAGES_DIR = "data/train"
 IMAGE_W         = 1024
 IMAGE_H         = 1024
