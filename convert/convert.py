@@ -1,3 +1,5 @@
+# Convert a Blender2Nerf dataset (transforms_train.json + points3d.ply) into a COLMAP sparse reconstruction
+
 import json
 import math
 import struct

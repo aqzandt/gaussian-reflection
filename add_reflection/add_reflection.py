@@ -1,3 +1,5 @@
+# This script changes the color of gaussians within a bounding box to black. The synthetic scene geometry is not great so it is currently not used.
+
 import copy
 from pathlib import Path
 
