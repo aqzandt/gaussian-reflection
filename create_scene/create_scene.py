@@ -31,8 +31,8 @@ def main():
     plane_size = 2.0 * R
 
     OPACITY_LOGIT = 12.0
-    SCALE_LARGE = -2.0
-    SCALE_THIN = -4.0
+    SCALE_LARGE = -1.5
+    SCALE_THIN = -10.0
 
     gray = (190/255.0, 255/255.0, 206/255.0)
     blue = (0/255.0, 148/255.0, 222/255.0)

@@ -22,7 +22,7 @@ on/near line 105 (note the '_' after small) in `lib\site-packages\torch\include\
 
 The synthetic scene is create in Blender and exported using the BlenderNeRF addon (<https://github.com/maximeraafat/BlenderNeRF>). This is then converted to COLMAP from convert/convert.py. The COLMAP data can then be trained on in gsplat.
 
-`python simple_trainer.py default --data-dir data/cornell --data-factor 1 --result_dir results/cornell`
+`python simple_trainer.py default --data-dir data/cornell --data-factor 1 --result_dir results/cornell_3dgs`
 
 or with 2DGS
 
@@ -33,4 +33,7 @@ It can then be viewed using the following command:
 
 `python simple_viewer.py --scene_grid 5 --ckpt results/cornell/ckpts/ckpt_29999_rank0.pt`
 
-`python simple_viewer.py --scene_grid 5 --ckpt ../../add_reflection/ckpt_29999_blueToBlack.pt`
+There is also a script to create a scene programmaticaly by directly placing the gaussians. After running the script it can be viewed using
+
+`python simple_viewer.py --scene_grid 5 --ckpt ../../create_scene/cube.pt`
+`python simple_viewer_reflect.py --scene_grid 5 --ckpt ../../create_scene/cube.pt`
