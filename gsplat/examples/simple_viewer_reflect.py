@@ -33,17 +33,18 @@ from nerfview import CameraState, RenderTabState, apply_float_colormap
 from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 
 
-# Pixels whose max RGB channel is below this (and alpha == 1) are mirrors.
-_MIRROR_THRESHOLD = 0.1
+# Pixels whose max RGB channel is below _MIRROR_THRESHOLD and alpha is above _ALPHA_THRESHOLD are considered mirrors.
+_MIRROR_THRESHOLD = 0.001
+_ALPHA_THRESHOLD = 0.99
 
 # Resolution of each cube map face. Lower = faster, higher = sharper reflections.
-_CUBEMAP_FACE_SIZE = 128
+_CUBEMAP_FACE_SIZE = 256
 
 # FOV multiplier for the planar reflected render. A value of 2.0 halves the
 # focal length, doubling the field of view so grazing-angle mirror pixels are
 # more likely to project inside the reflected render instead of falling back to
 # the cube map. Higher values cover more angles but reduce reflection sharpness.
-_PLANAR_REFL_FOV_SCALE = 2.0
+_PLANAR_REFL_FOV_SCALE = 1.5
 
 # (look_dir, up_hint) for the 6 cube map faces: ±X, ±Y, ±Z.
 # up_hint avoids degeneracy when look_dir is parallel to world Y.
@@ -216,6 +217,18 @@ def _reflect_camera(
 def main(local_rank: int, world_rank, world_size: int, args):
     torch.manual_seed(42)
     device = torch.device("cuda", local_rank)
+
+    # Optional forced surface normal (world space). When set, this overrides the
+    # per-pixel normals returned by the rasterizer and, in planar mode, the
+    # estimated plane normal — so every mirror pixel reflects about this single
+    # direction and the mirror surface is treated as the plane with this normal.
+    forced_normal = None
+    if args.normal is not None:
+        vals = [float(x) for x in args.normal.split(",")]
+        assert len(vals) == 3, "--normal must be three comma-separated values 'a,b,c'"
+        forced_normal = F.normalize(
+            torch.tensor(vals, dtype=torch.float32, device=device), dim=0
+        )
 
     if args.ckpt is None:
         (
@@ -433,12 +446,14 @@ def main(local_rank: int, world_rank, world_size: int, args):
 
         elif render_tab_state.render_mode == "cubemap":
             normals = info["normals"][0]           # [H, W, 3]
+            if forced_normal is not None:
+                normals = forced_normal.view(1, 1, 3).expand(height, width, 3)
             rgb    = render_colors[0, ..., :3].clamp(0.0, 1.0)
             alpha  = render_alphas[0, ..., 0:1]
 
             is_mirror = (
                 (rgb.max(dim=-1, keepdim=True).values < _MIRROR_THRESHOLD)
-                & (alpha > 0.99)
+                & (alpha > _ALPHA_THRESHOLD)
             )
 
             # Per-pixel view ray directions (world space)
@@ -489,6 +504,8 @@ def main(local_rank: int, world_rank, world_size: int, args):
 
         elif render_tab_state.render_mode == "planar":
             normals = info["normals"][0]           # [H, W, 3]
+            if forced_normal is not None:
+                normals = forced_normal.view(1, 1, 3).expand(height, width, 3)
             rgb    = render_colors[0, ..., :3].clamp(0.0, 1.0)
             depth  = render_colors[0, ..., 3]      # [H, W]  z-depth (camera space)
             alpha  = render_alphas[0, ..., 0:1]
@@ -691,6 +708,14 @@ if __name__ == "__main__":
         "--with_ut", action="store_true", help="use uncentered transform"
     )
     parser.add_argument("--with_eval3d", action="store_true", help="use eval 3D")
+    parser.add_argument(
+        "--normal",
+        type=str,
+        default=None,
+        help="force the surface normal as a comma-separated world-space direction "
+        "'a,b,c' (e.g. '-0.503,0.941,1.447'); overrides the per-pixel normals and "
+        "the estimated planar plane normal",
+    )
     args = parser.parse_args()
     assert args.scene_grid % 2 == 1, "scene_grid must be odd"
 

@@ -2,7 +2,7 @@
 !.gitignore
 old
 convert/data
-convert/__pycache__
+**/__pycache__
 *.blend1
 *.ckpt
 *.pt

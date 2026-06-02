@@ -37,3 +37,4 @@ There is also a script to create a scene programmaticaly by directly placing the
 
 `python simple_viewer.py --scene_grid 5 --ckpt ../../create_scene/cube.pt`
 `python simple_viewer_reflect.py --scene_grid 5 --ckpt ../../create_scene/cube.pt`
+`python simple_viewer_reflect.py --scene_grid 5 --ckpt ../../add_reflection/ckpt_29999_black_bbox.pt`
