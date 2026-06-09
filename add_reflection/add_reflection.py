@@ -1,15 +1,12 @@
-# This script turns every gaussian inside an (arbitrarily oriented) box fully
-# black and fully opaque, e.g. to paint a flat mirror/reflector into the scene.
+# This script marks every gaussian inside an (arbitrarily oriented) box as a
+# mirror by writing a per-gaussian boolean "mirror" flag into the checkpoint,
+# e.g. to paint a flat mirror/reflector into the scene.
 #
-# The box is given by its 8 corners below. The corners may be rotated relative
-# to the world axes, and they are only approximate (they do not describe a
-# perfect box). To cope with this we don't test against the raw corners; instead
-# we fit a clean oriented box to them via PCA:
-#   - the box centre is the average of the 8 corners,
-#   - the 3 box axes are the principal directions of the corner cloud,
-#   - the box half-sizes are how far the corners reach along each axis.
-# A gaussian is "inside" when, expressed in this box frame, it lies within the
-# half-sizes on all 3 axes. This is rotation-aware and robust to noisy corners.
+# The flag is the single source of truth: the renderer reads it to identify the
+# mirror, blacks those gaussians out at render time, and builds the reflection
+# from them. Color and opacity in the checkpoint are left untouched, so this
+# step is non-destructive and reversible.
+#
 
 import copy
 from pathlib import Path
@@ -17,58 +14,59 @@ from pathlib import Path
 import numpy as np
 import torch
 
-CKPT_PATH = Path(__file__).with_name("ckpt_29999.pt")
-OUT_PATH = Path(__file__).with_name("ckpt_29999_black_bbox.pt")
+# Values for playroom mirror example
 
-C0 = 0.28209479177387814  # SH DC coefficient: RGB = C0 * sh0 + 0.5
+# CKPT_PATH = Path(__file__).with_name("ckpt_29999.pt")
+# OUT_PATH = Path(__file__).with_name("ckpt_29999_black_bbox.pt")
+
+# WIDTH = 0.7
+# HEIGHT = 0.7
+# THICKNESS = 0.2
+# OFFSET_BACK = -0.03
+# OFFSET_RIGHT = 0
+# OFFSET_UP = 0
+# CAM_RIGHT_POS = np.array([-0.438,0.413,0.396], dtype=np.float64)
+# RIGHT_POS = np.array([-0.429,0.417,0.398], dtype=np.float64)
+# CAM_BACK_POS = np.array([-0.425,0.409,0.395], dtype=np.float64)
+# BACK_POS = np.array([-0.429,0.417,0.398], dtype=np.float64)
+# BOTTOM_LEFT = np.array([-0.880,1.208,0.677], dtype=np.float64)
+
+CKPT_PATH = Path(__file__).with_name("playroom.pt")
+OUT_PATH = Path(__file__).with_name("playroom_cubemap.pt")
+
+WIDTH = 0.3
+HEIGHT = 0.3
+THICKNESS = 0.3
+OFFSET_BACK = 0
+OFFSET_RIGHT = -0.05
+OFFSET_UP = -0.01
 
 # Camera position and look-at position for calculating local axes
-cam_right_pos = np.array([-0.438,0.413,0.396], dtype=np.float64)
-right_pos = np.array([-0.429,0.417,0.398], dtype=np.float64)
-cam_back_pos = np.array([-0.425,0.409,0.395], dtype=np.float64)
-back_pos = np.array([-0.429,0.417,0.398], dtype=np.float64)
+CAM_RIGHT_POS = np.array([-0.438,0.413,0.396], dtype=np.float64)
+RIGHT_POS = np.array([-0.429,0.417,0.398], dtype=np.float64)
+CAM_BACK_POS = np.array([-0.425,0.409,0.395], dtype=np.float64)
+BACK_POS = np.array([-0.429,0.417,0.398], dtype=np.float64)
 
 # --- Build box corners from a compact parameterization. ---
 # Bottom-left anchor of the box.
-BOTTOM_LEFT = np.array([-0.880,1.208,0.677], dtype=np.float64)
+BOTTOM_LEFT = np.array([-0.592,1.033,0.399], dtype=np.float64)
 # Two in-plane directions describing where "right" and "back" point.
-RIGHT_DIR = right_pos - cam_right_pos
-BACK_DIR = back_pos - cam_back_pos
-# Box span along RIGHT_DIR and BACK_DIR.
-WIDTH = 0.7
-HEIGHT = 0.7
-THICKNESS = 0.2
+right_dir = (RIGHT_POS - CAM_RIGHT_POS) / np.linalg.norm(RIGHT_POS - CAM_RIGHT_POS)
+back_dir = (BACK_POS - CAM_BACK_POS) / np.linalg.norm(BACK_POS - CAM_BACK_POS)
 
-right = RIGHT_DIR / np.linalg.norm(RIGHT_DIR)
-print(f"Right dir: {right}")
-back = BACK_DIR - np.dot(BACK_DIR, right) * right
+# Orthonormalize the frame: RIGHT_DIR, back, and normal are mutually
+# perpendicular unit vectors, so they directly form the box's axes.
+back = back_dir - np.dot(back_dir, right_dir) * right_dir
 back = back / np.linalg.norm(back)
 print(f"Back dir: {back}")
-normal = np.cross(right, back)
+normal = np.cross(right_dir, back)
 normal = normal / np.linalg.norm(normal)
-print(f"Normal dir: {normal}")
-base_bl = BOTTOM_LEFT
-base_br = base_bl + WIDTH * right
-base_tl = base_bl + THICKNESS * back
-base_tr = base_br + THICKNESS * back
 
-top_bl = base_bl + HEIGHT * normal
-top_br = base_br + HEIGHT * normal
-top_tl = base_tl + HEIGHT * normal
-top_tr = base_tr + HEIGHT * normal
+BOTTOM_LEFT += OFFSET_RIGHT * right_dir + OFFSET_BACK * back_dir + OFFSET_UP * normal
 
-corners = np.stack([
-    base_bl, base_br, base_tl, base_tr,
-    top_bl, top_br, top_tl, top_tr,
-])
-
-# Fit an oriented box to the (approximate) corners.
-center = corners.mean(axis=0)
-centered = corners - center
-# Principal axes of the corner cloud = the box's own axes (columns are unit vectors).
-_, _, axes = np.linalg.svd(centered, full_matrices=False)
-# Half-size along each axis = furthest a corner reaches in that direction.
-half_sizes = np.abs(centered @ axes.T).max(axis=0)
+axes = np.stack([right_dir, back, normal])              # rows are unit axes
+half_sizes = np.array([WIDTH, THICKNESS, HEIGHT]) / 2.0
+center = BOTTOM_LEFT + 0.5 * (WIDTH * right_dir + THICKNESS * back + HEIGHT * normal)
 
 ckpt = torch.load(CKPT_PATH, map_location="cpu", weights_only=False)
 out = copy.deepcopy(ckpt)
@@ -82,14 +80,9 @@ print(f"Box center: {center.tolist()}")
 print(f"Box half-sizes: {half_sizes.tolist()}")
 print(f"Gaussians inside box: {int(inside.sum())} / {means.shape[0]}")
 
-# Fully black: choose sh0 so that RGB = C0 * sh0 + 0.5 = 0, and kill higher SH.
-sh0_black = torch.tensor([-0.5 / C0] * 3, dtype=out["splats"]["sh0"].dtype)
-out["splats"]["sh0"][inside] = sh0_black.view(1, 1, 3)
-out["splats"]["shN"][inside] = 0.0
-
-# Fully opaque: opacities are raw logits (sigmoid is applied at load time),
-# so a large positive value gives sigmoid(opacity) = 1.
-out["splats"]["opacities"][inside] = 30.0
+# Write the per-gaussian mirror flag. The renderer uses this to identify the
+# mirror; it does the black-out at render time, so we leave color/opacity as-is.
+out["splats"]["mirror"] = torch.from_numpy(inside).bool()
 
 torch.save(out, OUT_PATH)
 print(f"Saved to {OUT_PATH.name}")

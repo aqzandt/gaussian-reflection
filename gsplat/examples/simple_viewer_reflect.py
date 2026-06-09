@@ -33,18 +33,15 @@ from nerfview import CameraState, RenderTabState, apply_float_colormap
 from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 
 
-# Pixels whose max RGB channel is below _MIRROR_THRESHOLD and alpha is above _ALPHA_THRESHOLD are considered mirrors.
+# A Gaussian is classified as a mirror when its DC (base) color is darker than
+# this on every channel.
 _MIRROR_THRESHOLD = 0.001
-_ALPHA_THRESHOLD = 0.99
+
+# A pixel counts as part of the mirror when its mirror coverage exceeds this.
+_COVERAGE_THRESHOLD = 0.1
 
 # Resolution of each cube map face. Lower = faster, higher = sharper reflections.
 _CUBEMAP_FACE_SIZE = 256
-
-# FOV multiplier for the planar reflected render. A value of 2.0 halves the
-# focal length, doubling the field of view so grazing-angle mirror pixels are
-# more likely to project inside the reflected render instead of falling back to
-# the cube map. Higher values cover more angles but reduce reflection sharpness.
-_PLANAR_REFL_FOV_SCALE = 1.5
 
 # (look_dir, up_hint) for the 6 cube map faces: ±X, ±Y, ±Z.
 # up_hint avoids degeneracy when look_dir is parallel to world Y.
@@ -188,6 +185,47 @@ def _sample_cubemap(
     return result
 
 
+@torch.no_grad()
+def _render_mirror_coverage(
+    means, quats, scales, opacities, mirror_colors,
+    viewmat, K, width, height, render_tab_state, device, with_ut,
+):
+    """Render screen-space mirror coverage in [0, 1].
+
+    Mirror Gaussians are colored white and every other Gaussian black, then
+    rendered with the *original* opacities over a black background. Front-to-
+    back alpha compositing makes each pixel equal to the fraction of its final
+    color contributed by mirror Gaussians: ~1 where an opaque mirror is the
+    frontmost surface, 0 where empty or fully occluded by a non-mirror object,
+    and a smooth ramp across a stretched Gaussian's soft, faded edge.
+
+    This replaces thresholding the composited RGB, which left a hard black rim
+    wherever a stretched mirror Gaussian's edge was dark-but-not-black or
+    not-quite-opaque. Because it is rendered with the full scene's opacities and
+    depth ordering, it is also occlusion-aware for free.
+
+    Returns:
+        coverage [H, W, 1] in [0, 1]
+    """
+    cov_colors, _, _ = rasterization(
+        means, quats, scales, opacities, mirror_colors,
+        viewmat[None], K[None], width, height,
+        sh_degree=None,
+        near_plane=render_tab_state.near_plane,
+        far_plane=render_tab_state.far_plane,
+        radius_clip=render_tab_state.radius_clip,
+        eps2d=render_tab_state.eps2d,
+        camera_model=render_tab_state.camera_model,
+        rasterize_mode=render_tab_state.rasterize_mode,
+        packed=False,
+        with_ut=with_ut,
+        with_eval3d=True,
+        render_mode="RGB",
+        backgrounds=torch.zeros(1, 3, device=device),
+    )
+    return cov_colors[0, ..., 0:1].clamp(0.0, 1.0)  # [H, W, 1]
+
+
 def _reflect_camera(
     c2w: torch.Tensor, plane_point: torch.Tensor, plane_normal: torch.Tensor
 ) -> torch.Tensor:
@@ -229,6 +267,21 @@ def main(local_rank: int, world_rank, world_size: int, args):
         forced_normal = F.normalize(
             torch.tensor(vals, dtype=torch.float32, device=device), dim=0
         )
+
+    # Optional forced mirror mean (world-space point). When set, this overrides
+    # the mirror Gaussian centroid used as the planar plane point and the cube
+    # map render origin. For the planar reflection only its offset along the
+    # plane normal matters, so any point lying on the true mirror plane removes
+    # the depth offset that makes the reflection drift with camera distance.
+    forced_mirror_mean = None
+    if args.mirror_mean is not None:
+        vals = [float(x) for x in args.mirror_mean.split(",")]
+        assert len(vals) == 3, "--mirror_mean must be three comma-separated values 'x,y,z'"
+        forced_mirror_mean = torch.tensor(vals, dtype=torch.float32, device=device)
+
+    # Per-Gaussian mirror flag (bool [N]) loaded from the checkpoint, or None
+    # when absent (legacy black-painted checkpoints fall back to a color test).
+    mirror_flag = None
 
     if args.ckpt is None:
         (
@@ -309,6 +362,7 @@ def main(local_rank: int, world_rank, world_size: int, args):
         )
     else:
         means, quats, scales, opacities, sh0, shN = [], [], [], [], [], []
+        mirror = []
         for ckpt_path in args.ckpt:
             ckpt = torch.load(ckpt_path, map_location=device)["splats"]
             means.append(ckpt["means"])
@@ -317,6 +371,11 @@ def main(local_rank: int, world_rank, world_size: int, args):
             opacities.append(torch.sigmoid(ckpt["opacities"]))
             sh0.append(ckpt["sh0"])
             shN.append(ckpt["shN"])
+            n = ckpt["means"].shape[0]
+            if "mirror" in ckpt:
+                mirror.append(ckpt["mirror"].to(device).bool().reshape(-1))
+            else:
+                mirror.append(torch.zeros(n, dtype=torch.bool, device=device))
         means = torch.cat(means, dim=0)
         quats = torch.cat(quats, dim=0)
         scales = torch.cat(scales, dim=0)
@@ -325,12 +384,23 @@ def main(local_rank: int, world_rank, world_size: int, args):
         shN = torch.cat(shN, dim=0)
         colors = torch.cat([sh0, shN], dim=-2)
         sh_degree = int(math.sqrt(colors.shape[-2]) - 1)
+        mirror = torch.cat(mirror, dim=0)
+        if mirror.any():
+            mirror_flag = mirror
+            print(f"Loaded mirror flag: {int(mirror.sum())} / {len(mirror)} Gaussians")
         print("Number of Gaussians:", len(means))
 
     # --- Cached scene-static reflection data ----------------------------
     # mirror_cache[0]: dict with keys:
     #   "opacities_refl"  – opacities with mirror Gaussians zeroed out
+    #   "mirror_colors"   – [N, 3] direct colors: white for mirror Gaussians,
+    #                       black for the rest (used to render coverage)
+    #   "colors_display"  – colors with mirror Gaussians blacked out, used for
+    #                       the main render so the additive reflection composite
+    #                       works (mirror reads as a black hole at render time
+    #                       instead of having black baked into the checkpoint)
     #   "mirror_origin"   – mean world position of mirror Gaussians
+    #   "plane_normal"    – unit planar-mirror normal (world space) or None
     #   "cubemap"         – (face_images, K_cm, face_viewmats) or None
     mirror_cache = [None]
 
@@ -338,21 +408,70 @@ def main(local_rank: int, world_rank, world_size: int, args):
         """Populate mirror_cache on first call."""
         if mirror_cache[0] is not None:
             return
-        if sh_degree is not None:
-            dc = colors[:, 0, :] * _SH_C0 + 0.5
+
+        # Prefer the explicit per-Gaussian mirror flag from the checkpoint.
+        # Fall back to the legacy "fully black DC" test for old checkpoints.
+        if mirror_flag is not None:
+            is_mirror_gauss = mirror_flag
         else:
-            dc = colors[:, 0, :]
-        is_mirror_gauss = dc.max(dim=-1).values < _MIRROR_THRESHOLD
-        origin = (
-            means[is_mirror_gauss].mean(dim=0)
-            if is_mirror_gauss.any()
-            else means.mean(dim=0)
-        )
+            if sh_degree is not None:
+                dc = colors[:, 0, :] * _SH_C0 + 0.5
+            else:
+                dc = colors[:, 0, :]
+            is_mirror_gauss = dc.max(dim=-1).values < _MIRROR_THRESHOLD
+
+        calculated_origin = means[is_mirror_gauss].mean(dim=0)
+        print("Calculated mirror mean:", calculated_origin.tolist())
+        if forced_mirror_mean is not None:
+            origin = forced_mirror_mean
+            print("Using forced mirror mean at", origin.tolist())
+        elif is_mirror_gauss.any():
+            origin = calculated_origin
+        else:
+            origin = means.mean(dim=0)
         opacities_refl = opacities.clone()
         opacities_refl[is_mirror_gauss] = 0.0
+        mirror_colors = (
+            is_mirror_gauss.to(means.dtype).unsqueeze(-1).repeat(1, 3).contiguous()
+        )
+
+        # Runtime black-out of mirror Gaussians for the main render. The
+        # checkpoint keeps their original color; here we set the DC term so
+        # RGB = C0*sh0 + 0.5 = 0 and zero the higher-order SH, reproducing the
+        # old baked-black look without destroying the on-disk data.
+        colors_display = colors.clone()
+        if sh_degree is not None:
+            colors_display[is_mirror_gauss, 0, :] = -0.5 / _SH_C0
+            colors_display[is_mirror_gauss, 1:, :] = 0.0
+        else:
+            colors_display[is_mirror_gauss, 0, :] = 0.0
+
+        # Scene-static planar-mirror normal. The mirror is flat and fixed, so
+        # its normal is too — we fit it once to the mirror Gaussian point cloud
+        # via PCA (the smallest-variance eigenvector of the covariance is the
+        # plane normal). This is robust and distance-invariant, unlike averaging
+        # the rasterized per-pixel normals per frame, which got noisy as the
+        # mirror shrank in view and made the reflected-camera pose error grow
+        # with viewing distance. A forced --normal overrides it. Sign is fixed
+        # toward the camera each frame, so the orientation here is arbitrary.
+        if forced_normal is not None:
+            plane_normal = forced_normal
+            print("Using forced plane normal", plane_normal.tolist())
+        elif is_mirror_gauss.sum() >= 3:
+            pts = means[is_mirror_gauss]
+            centered = pts - pts.mean(dim=0)
+            _, eigvecs = torch.linalg.eigh(centered.T @ centered)
+            plane_normal = F.normalize(eigvecs[:, 0], dim=0)
+            print("PCA plane normal:", plane_normal.tolist())
+        else:
+            plane_normal = None
+
         mirror_cache[0] = {
             "opacities_refl": opacities_refl,
+            "mirror_colors": mirror_colors,
+            "colors_display": colors_display,
             "mirror_origin": origin,
+            "plane_normal": plane_normal,
             "cubemap": None,
         }
 
@@ -372,24 +491,32 @@ def main(local_rank: int, world_rank, world_size: int, args):
         K = torch.from_numpy(K).float().to(device)
         viewmat = c2w.inverse()
 
-        is_reflection_mode = render_tab_state.render_mode in ("cubemap", "planar")
-
-        # Planar mode needs depth in the main render to unproject mirror pixels.
         RENDER_MODE_MAP = {
             "rgb": "RGB",
             "depth(accumulated)": "D",
             "depth(expected)": "ED",
             "alpha": "RGB",
             "cubemap": "RGB",
-            "planar": "RGB+D",
+            "planar": "RGB",
         }
+
+        # In reflection modes the mirror Gaussians must read as black in the
+        # main render, so the additive coverage composite below replaces them
+        # with the reflection. The blackout is applied at render time from the
+        # per-Gaussian mirror flag (see _ensure_mirror_cache); other modes show
+        # the mirror's original appearance.
+        if render_tab_state.render_mode in ("cubemap", "planar"):
+            _ensure_mirror_cache(render_tab_state)
+            main_colors = mirror_cache[0]["colors_display"]
+        else:
+            main_colors = colors
 
         render_colors, render_alphas, info = rasterization(
             means,  # [N, 3]
             quats,  # [N, 4]
             scales,  # [N, 3]
             opacities,  # [N]
-            colors,  # [N, S, 3]
+            main_colors,  # [N, S, 3]
             viewmat[None],  # [1, 4, 4]
             K[None],  # [1, 3, 3]
             width,
@@ -411,7 +538,7 @@ def main(local_rank: int, world_rank, world_size: int, args):
             packed=False,
             with_ut=args.with_ut,
             with_eval3d=True,
-            return_normals=is_reflection_mode,
+            return_normals=(render_tab_state.render_mode == "cubemap"),
         )
         render_tab_state.total_gs_count = len(means)
         render_tab_state.rendered_gs_count = (info["radii"] > 0).all(-1).sum().item()
@@ -448,13 +575,7 @@ def main(local_rank: int, world_rank, world_size: int, args):
             normals = info["normals"][0]           # [H, W, 3]
             if forced_normal is not None:
                 normals = forced_normal.view(1, 1, 3).expand(height, width, 3)
-            rgb    = render_colors[0, ..., :3].clamp(0.0, 1.0)
-            alpha  = render_alphas[0, ..., 0:1]
-
-            is_mirror = (
-                (rgb.max(dim=-1, keepdim=True).values < _MIRROR_THRESHOLD)
-                & (alpha > _ALPHA_THRESHOLD)
-            )
+            rgb = render_colors[0, ..., :3].clamp(0.0, 1.0)
 
             # Per-pixel view ray directions (world space)
             uu, vv = torch.meshgrid(
@@ -495,58 +616,70 @@ def main(local_rank: int, world_rank, world_size: int, args):
             face_images, K_cm, face_viewmats = cache["cubemap"]
             reflection_color = _sample_cubemap(face_images, K_cm, face_viewmats, reflected, device)
 
+            # Soft, occlusion-aware mirror coverage replaces the hard threshold
+            # mask, so stretched mirror Gaussians no longer leave a black rim.
+            coverage = _render_mirror_coverage(
+                means, quats, scales, opacities, cache["mirror_colors"],
+                viewmat, K, width, height, render_tab_state, device, args.with_ut,
+            )
+
+            # Additive composite: mirror Gaussians render as black, so rgb
+            # already holds background*(1 - coverage). Adding coverage *
+            # reflection replaces the black mirror contribution with the
+            # reflection and feathers the mirror's soft edges.
             renders = (
-                torch.where(is_mirror, reflection_color, rgb)
+                (rgb + coverage * reflection_color)
                 .clamp(0.0, 1.0)
                 .cpu()
                 .numpy()
             )
 
         elif render_tab_state.render_mode == "planar":
-            normals = info["normals"][0]           # [H, W, 3]
-            if forced_normal is not None:
-                normals = forced_normal.view(1, 1, 3).expand(height, width, 3)
-            rgb    = render_colors[0, ..., :3].clamp(0.0, 1.0)
-            depth  = render_colors[0, ..., 3]      # [H, W]  z-depth (camera space)
-            alpha  = render_alphas[0, ..., 0:1]
+            rgb = render_colors[0, ..., :3].clamp(0.0, 1.0)
 
-            is_mirror = (
-                (rgb.max(dim=-1, keepdim=True).values < _MIRROR_THRESHOLD)
-                & (alpha > 0.99)
+            _ensure_mirror_cache(render_tab_state)
+            cache = mirror_cache[0]
+
+            # Soft, occlusion-aware mirror coverage in [0, 1] (replaces a hard
+            # RGB/alpha threshold mask so stretched mirror Gaussians no longer
+            # leave a black rim). Used to locate the mirror and to feather its
+            # soft edges in the composite.
+            coverage = _render_mirror_coverage(
+                means, quats, scales, opacities, cache["mirror_colors"],
+                viewmat, K, width, height, render_tab_state, device, args.with_ut,
             )
+            has_mirror = (coverage[..., 0] > _COVERAGE_THRESHOLD).any()
 
-            if not is_mirror.any():
+            if cache["plane_normal"] is None or not has_mirror:
                 renders = rgb.cpu().numpy()
             else:
-                # --- Estimate mirror plane ---------------------------------
-                # Plane normal: mean of per-pixel normals at mirror pixels,
-                # flipped to face the camera.
-                mirror_mask_2d = is_mirror[..., 0]  # [H, W]
-                plane_normal = F.normalize(normals[mirror_mask_2d].mean(dim=0), dim=0)
-
-                _ensure_mirror_cache(render_tab_state)
-                cache = mirror_cache[0]
+                # Scene-static mirror plane: cached PCA normal + mirror
+                # centroid, with the normal oriented toward the current camera.
                 plane_point = cache["mirror_origin"]
-
+                plane_normal = cache["plane_normal"]
                 if ((c2w[:3, 3] - plane_point) * plane_normal).sum() < 0:
                     plane_normal = -plane_normal
 
-                # --- Reflect camera about the mirror plane ----------------
+                # Reflect the camera about the plane and render the scene from
+                # the mirror-image viewpoint, with the mirror Gaussians removed
+                # (opacities_refl = 0) so they don't occlude the reflection.
                 c2w_refl = _reflect_camera(c2w, plane_point, plane_normal)
                 viewmat_refl = c2w_refl.inverse()
 
-                # --- Render from reflected camera -------------------------
-                # Mirror Gaussians are excluded (opacities_refl = 0 for them)
-                # so they don't occlude the reflected scene.
-                # K_refl widens the FOV by _PLANAR_REFL_FOV_SCALE so that
-                # more grazing-angle mirror pixels project inside the render.
-                K_refl = K.clone()
-                K_refl[0, 0] = K[0, 0] / _PLANAR_REFL_FOV_SCALE
-                K_refl[1, 1] = K[1, 1] / _PLANAR_REFL_FOV_SCALE
+                # Plane-clip the reflected render: a planar mirror only reflects
+                # the half-space in front of it (the +plane_normal side). The
+                # mirror-image camera sits behind the plane, so any Gaussian on
+                # the back side lies between it and the reflected scene and would
+                # occlude it — worse the farther the camera recedes, which is why
+                # the reflection degraded with distance. Cull the back half-space
+                # (equivalent to an oblique near-plane clip at the mirror plane).
+                side = (means - plane_point) @ plane_normal          # [N]
+                opacities_refl = cache["opacities_refl"].clone()
+                opacities_refl[side < 0.0] = 0.0
 
                 refl_colors, _, _ = rasterization(
-                    means, quats, scales, cache["opacities_refl"], colors,
-                    viewmat_refl[None], K_refl[None], width, height,
+                    means, quats, scales, opacities_refl, colors,
+                    viewmat_refl[None], K[None], width, height,
                     sh_degree=(
                         min(render_tab_state.max_sh_degree, sh_degree)
                         if sh_degree is not None else None
@@ -561,106 +694,24 @@ def main(local_rank: int, world_rank, world_size: int, args):
                 )
                 refl_rgb = refl_colors[0, ..., :3].clamp(0.0, 1.0)  # [H, W, 3]
 
-                # --- Unproject mirror pixels to world space ---------------
-                # Using accumulated z-depth: pos_cam = (dx, dy, dz) * depth
-                uu, vv = torch.meshgrid(
-                    torch.arange(width, device=device, dtype=torch.float32),
-                    torch.arange(height, device=device, dtype=torch.float32),
-                    indexing="xy",
-                )
-                pos_cam = torch.stack(
-                    [
-                        (uu - K[0, 2]) / K[0, 0] * depth,
-                        (vv - K[1, 2]) / K[1, 1] * depth,
-                        depth,
-                    ],
-                    dim=-1,
-                )  # [H, W, 3] camera-space positions
-                pos_world = (
-                    (c2w[:3, :3] @ pos_cam.reshape(-1, 3).T).T.reshape(height, width, 3)
-                    + c2w[:3, 3]
-                )  # [H, W, 3]
+                # _reflect_camera builds an exact mirror-image camera (only the
+                # right axis is rebuilt to keep det=+1, which horizontally flips
+                # the rendered image), so the reflected render *is* the
+                # reflection and just needs un-flipping. For any point on the
+                # mirror plane, projecting it into this camera reduces to a
+                # horizontal flip about the principal point — the depth along
+                # the view ray cancels in the perspective divide. So the
+                # ray-plane-intersect + reproject + grid_sample collapses to
+                # flipping refl_rgb along the width axis (assumes a centred
+                # principal point, as the viewer cameras use).
+                reflection_color = torch.flip(refl_rgb, dims=[1])  # [H, W, 3]
 
-                # --- Project world positions into reflected camera --------
-                pos_h = torch.cat(
-                    [pos_world, torch.ones(height, width, 1, device=device)], dim=-1
-                )  # [H, W, 4]
-                pos_refl = (
-                    (viewmat_refl @ pos_h.reshape(-1, 4).T).T.reshape(height, width, 4)
-                )
-                z_refl = pos_refl[..., 2].clamp(min=1e-6)
-                u_refl = pos_refl[..., 0] / z_refl * K_refl[0, 0] + K_refl[0, 2]
-                v_refl = pos_refl[..., 1] / z_refl * K_refl[1, 1] + K_refl[1, 2]
-
-                # Mirror pixels whose projection falls outside the reflected
-                # render's bounds are handled by cube map fallback below.
-                in_bounds = (
-                    (u_refl >= 0) & (u_refl < width)
-                    & (v_refl >= 0) & (v_refl < height)
-                ).unsqueeze(-1)  # [H, W, 1]
-
-                u_n = (u_refl / (width - 1)) * 2.0 - 1.0
-                v_n = (v_refl / (height - 1)) * 2.0 - 1.0
-                grid = torch.stack([u_n, v_n], dim=-1).unsqueeze(0)  # [1, H, W, 2]
-
-                refl_img = refl_rgb.permute(2, 0, 1).unsqueeze(0)    # [1, 3, H, W]
-                sampled_refl = (
-                    F.grid_sample(
-                        refl_img, grid,
-                        align_corners=True, padding_mode="zeros", mode="bilinear",
-                    )
-                    .squeeze(0).permute(1, 2, 0)  # [H, W, 3]
-                )
-
-                # --- Cube map fallback for out-of-bounds mirror pixels ----
-                # The reflected camera shares the main camera's FOV, so at
-                # grazing angles some mirror pixels project outside it.
-                # The cube map covers all directions and fills those gaps.
-                uu, vv = torch.meshgrid(
-                    torch.arange(width, device=device, dtype=torch.float32),
-                    torch.arange(height, device=device, dtype=torch.float32),
-                    indexing="xy",
-                )
-                ray_dirs = torch.stack(
-                    [
-                        (uu - K[0, 2]) / K[0, 0],
-                        (vv - K[1, 2]) / K[1, 1],
-                        torch.ones(height, width, device=device),
-                    ],
-                    dim=-1,
-                )
-                ray_dirs = F.normalize(ray_dirs, dim=-1)
-                ray_dirs = (c2w[:3, :3] @ ray_dirs.reshape(-1, 3).T).T.reshape(
-                    height, width, 3
-                )
-                n_cm = F.normalize(normals, dim=-1)
-                dot_cm = (ray_dirs * n_cm).sum(dim=-1, keepdim=True)
-                reflected_cm = ray_dirs - 2.0 * dot_cm * n_cm
-
-                if cache["cubemap"] is None:
-                    print(
-                        f"Rendering cube map fallback from "
-                        f"{cache['mirror_origin'].tolist()} "
-                        f"({_CUBEMAP_FACE_SIZE}px per face)..."
-                    )
-                    cache["cubemap"] = _render_cubemap(
-                        means, quats, scales, cache["opacities_refl"], colors,
-                        sh_degree, cache["mirror_origin"], device, render_tab_state,
-                    )
-                    print("Cube map ready.")
-
-                face_images, K_cm, face_viewmats = cache["cubemap"]
-                cubemap_color = _sample_cubemap(
-                    face_images, K_cm, face_viewmats, reflected_cm, device
-                )
-
-                # --- Composite --------------------------------------------
-                # Priority: planar (in-bounds) > cube map (out-of-bounds) > rgb
-                is_valid_mirror = is_mirror & in_bounds
-                is_oob_mirror   = is_mirror & ~in_bounds
+                # Additive, coverage-weighted composite: mirror Gaussians render
+                # as black, so rgb already holds background*(1 - coverage);
+                # adding coverage * reflection replaces the black mirror
+                # contribution and feathers the mirror's soft edges.
                 renders = (
-                    torch.where(is_valid_mirror, sampled_refl,
-                    torch.where(is_oob_mirror,   cubemap_color, rgb))
+                    (rgb + coverage * reflection_color)
                     .clamp(0.0, 1.0)
                     .cpu()
                     .numpy()
@@ -715,6 +766,15 @@ if __name__ == "__main__":
         help="force the surface normal as a comma-separated world-space direction "
         "'a,b,c' (e.g. '-0.503,0.941,1.447'); overrides the per-pixel normals and "
         "the estimated planar plane normal",
+    )
+    parser.add_argument(
+        "--mirror_mean",
+        type=str,
+        default=None,
+        help="force the mirror mean as a comma-separated world-space point "
+        "'x,y,z'; overrides the mirror Gaussian centroid used as the planar "
+        "plane point and the cube map origin (use a point on the true mirror "
+        "plane)",
     )
     args = parser.parse_args()
     assert args.scene_grid % 2 == 1, "scene_grid must be odd"

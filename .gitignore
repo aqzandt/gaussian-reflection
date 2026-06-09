@@ -6,3 +6,4 @@ convert/data
 *.blend1
 *.ckpt
 *.pt
+scenes
