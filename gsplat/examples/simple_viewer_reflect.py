@@ -496,6 +496,7 @@ def main(local_rank: int, world_rank, world_size: int, args):
             "depth(accumulated)": "D",
             "depth(expected)": "ED",
             "alpha": "RGB",
+            "normal": "RGB",
             "cubemap": "RGB",
             "planar": "RGB",
         }
@@ -538,7 +539,7 @@ def main(local_rank: int, world_rank, world_size: int, args):
             packed=False,
             with_ut=args.with_ut,
             with_eval3d=True,
-            return_normals=(render_tab_state.render_mode == "cubemap"),
+            return_normals=render_tab_state.render_mode in ("cubemap", "normal"),
         )
         render_tab_state.total_gs_count = len(means)
         render_tab_state.rendered_gs_count = (info["radii"] > 0).all(-1).sum().item()
@@ -570,6 +571,14 @@ def main(local_rank: int, world_rank, world_size: int, args):
             renders = (
                 apply_float_colormap(alpha, render_tab_state.colormap).cpu().numpy()
             )
+
+        elif render_tab_state.render_mode == "normal":
+            # World-space per-pixel normals mapped to RGB ([-1,1] -> [0,1]).
+            # Masked by alpha so empty background stays black instead of gray.
+            normals = F.normalize(info["normals"][0], dim=-1)  # [H, W, 3]
+            normals_rgb = normals * 0.5 + 0.5
+            normals_rgb = normals_rgb * render_alphas[0]
+            renders = normals_rgb.clamp(0.0, 1.0).cpu().numpy()
 
         elif render_tab_state.render_mode == "cubemap":
             normals = info["normals"][0]           # [H, W, 3]
