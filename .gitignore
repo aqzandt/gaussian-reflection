@@ -7,3 +7,4 @@ convert/data
 *.ckpt
 *.pt
 scenes
+cornell_scene

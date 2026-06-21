@@ -31,8 +31,8 @@ import torch
 # BACK_POS = np.array([-0.429,0.417,0.398], dtype=np.float64)
 # BOTTOM_LEFT = np.array([-0.880,1.208,0.677], dtype=np.float64)
 
-CKPT_PATH = Path(__file__).with_name("playroom_2dgs.pt")
-OUT_PATH = Path(__file__).with_name("playroom_2dgs_cubemap.pt")
+CKPT_PATH = Path(__file__).with_name("playroom.pt")
+OUT_PATH = Path(__file__).with_name("playroom_cubemap.pt")
 
 WIDTH = 0.3
 HEIGHT = 0.3

@@ -1,14 +1,11 @@
 import torch
 import math
 
-
 C0 = 0.28209479177387814
-
 
 def color_to_sh0(rgb):
     rgb = torch.tensor(rgb, dtype=torch.float32)
     return (rgb - 0.5) / C0
-
 
 def make_plane(n, origin, u_vec, v_vec, color):
     # origin: center of plane
@@ -24,7 +21,6 @@ def make_plane(n, origin, u_vec, v_vec, color):
     sh0 = color_to_sh0(color).view(1, 3).repeat(n, 1).unsqueeze(1)
     return pts, sh0
 
-
 def main():
     per_plane = 1000
     R = 3.0
@@ -34,8 +30,8 @@ def main():
     SCALE_LARGE = -1.5
     SCALE_THIN = -10.0
 
-    gray = (190/255.0, 255/255.0, 206/255.0)
-    blue = (0/255.0, 148/255.0, 222/255.0)
+    gray = (128/255.0, 128/255.0, 128/255.0)
+    # blue = (0/255.0, 148/255.0, 222/255.0)
     green = (105/255.0, 177/255.0, 87/255.0)
     orange = (167/255.0, 129/255.0, 43/255.0)
     purple = (178/255.0, 0/255.0, 255/255.0)
@@ -46,22 +42,24 @@ def main():
     span_y = torch.tensor([0.0, plane_size, 0.0], dtype=torch.float32)
     span_z = torch.tensor([0.0, 0.0, plane_size], dtype=torch.float32)
 
-    # (origin, u_vec, v_vec, color, normal_axis)
+    # (origin, u_vec, v_vec, color, normal_axis, is_mirror)
     # normal_axis: 0=x, 1=y, 2=z — the axis the plane's normal points along
+    # is_mirror: True marks this plane's Gaussians as a mirror via an explicit
+    #            per-Gaussian flag (no longer relying on the black-color test).
     planes = [
-        # (torch.tensor([0.0, 0.0, -R]), span_x, span_y, blue,   2),  # floor
-        (torch.tensor([0.0, 0.0, -R]), span_x, span_y, black,   2),  # reflective floor (black)
-        (torch.tensor([0.0, 0.0,  R]), span_x, span_y, gray,   2),  # ceiling
-        (torch.tensor([0.0, -R, 0.0]), span_x, span_z, green,  1),  # back
-        (torch.tensor([0.0,  R, 0.0]), span_x, span_z, orange, 1),  # front
-        (torch.tensor([-R, 0.0, 0.0]), span_y, span_z, purple, 0),  # left
-        (torch.tensor([ R, 0.0, 0.0]), span_y, span_z, red,    0),  # right
+        (torch.tensor([0.0, 0.0, -R]), span_x, span_y, black,   2, True),   # reflective floor
+        (torch.tensor([0.0, 0.0,  R]), span_x, span_y, gray,   2, False),  # ceiling
+        (torch.tensor([0.0, -R, 0.0]), span_x, span_z, green,  1, False),  # back
+        (torch.tensor([0.0,  R, 0.0]), span_x, span_z, orange, 1, False),  # front
+        (torch.tensor([-R, 0.0, 0.0]), span_y, span_z, purple, 0, False),  # left
+        (torch.tensor([ R, 0.0, 0.0]), span_y, span_z, red,    0, False),  # right
     ]
 
     means_list = []
     sh0_list = []
     scales_list = []
-    for origin, uvec, vvec, color, normal_axis in planes:
+    mirror_list = []
+    for origin, uvec, vvec, color, normal_axis, is_mirror in planes:
         pts, s0 = make_plane(per_plane, origin, uvec, vvec, color)
         means_list.append(pts)
         sh0_list.append(s0)
@@ -70,9 +68,14 @@ def main():
         s[normal_axis] = SCALE_THIN
         scales_list.append(s.unsqueeze(0).repeat(per_plane, 1))
 
+        mirror_list.append(
+            torch.full((per_plane,), is_mirror, dtype=torch.bool)
+        )
+
     means = torch.cat(means_list, dim=0)
     sh0 = torch.cat(sh0_list, dim=0)
     scales = torch.cat(scales_list, dim=0)
+    mirror = torch.cat(mirror_list, dim=0)
 
     N = means.shape[0]
 
@@ -90,6 +93,7 @@ def main():
             'scales': scales,
             'sh0': sh0,
             'shN': shN,
+            'mirror': mirror,
         }
     }
 

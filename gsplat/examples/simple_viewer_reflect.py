@@ -33,15 +33,11 @@ from nerfview import CameraState, RenderTabState, apply_float_colormap
 from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 
 
-# A Gaussian is classified as a mirror when its DC (base) color is darker than
-# this on every channel.
-_MIRROR_THRESHOLD = 0.001
-
 # A pixel counts as part of the mirror when its mirror coverage exceeds this.
 _COVERAGE_THRESHOLD = 0.1
 
 # Resolution of each cube map face. Lower = faster, higher = sharper reflections.
-_CUBEMAP_FACE_SIZE = 256
+_CUBEMAP_FACE_SIZE = 1024
 
 # (look_dir, up_hint) for the 6 cube map faces: ±X, ±Y, ±Z.
 # up_hint avoids degeneracy when look_dir is parallel to world Y.
@@ -97,7 +93,7 @@ def _render_cubemap(
         face_viewmats [6, 4, 4]     world-to-camera per face
     """
     S = _CUBEMAP_FACE_SIZE
-    f = S / 2.0  # focal length for 90° FOV
+    f = S / 2.0  # focal length for an exact 90° FOV
     K_cm = torch.tensor(
         [[f, 0.0, S / 2.0], [0.0, f, S / 2.0], [0.0, 0.0, 1.0]],
         dtype=torch.float32, device=device,
@@ -168,16 +164,22 @@ def _sample_cubemap(
         dir_cam = (R @ dirs_flat.T).T.reshape(H, W, 3)
 
         z = dir_cam[..., 2].clamp(min=1e-6)
+        # u, v are continuous pixel coordinates (pixel centers at i+0.5), since
+        # the faces are rendered with f = S/2, cx = cy = S/2.
         u = (dir_cam[..., 0] / z) * K_cm[0, 0] + K_cm[0, 2]
         v = (dir_cam[..., 1] / z) * K_cm[1, 1] + K_cm[1, 2]
 
-        u_n = (u / (S - 1)) * 2.0 - 1.0
-        v_n = (v / (S - 1)) * 2.0 - 1.0
+        # Normalize with the half-pixel (align_corners=False) convention:
+        # [0, S] pixel-edges map to [-1, 1]. This makes the 6 faces tile exactly
+        # at their shared 90° boundaries. The previous (S-1)/align_corners=True
+        # mapping was off by half a pixel and left visible edge seams.
+        u_n = (u / S) * 2.0 - 1.0
+        v_n = (v / S) * 2.0 - 1.0
         grid = torch.stack([u_n, v_n], dim=-1).unsqueeze(0)
 
         face_img = face_images[i].permute(2, 0, 1).unsqueeze(0)
         sampled = (
-            F.grid_sample(face_img, grid, align_corners=True, padding_mode="border", mode="bilinear")
+            F.grid_sample(face_img, grid, align_corners=False, padding_mode="border", mode="bilinear")
             .squeeze(0).permute(1, 2, 0)
         )
         result[mask] = sampled[mask]
@@ -279,8 +281,8 @@ def main(local_rank: int, world_rank, world_size: int, args):
         assert len(vals) == 3, "--mirror_mean must be three comma-separated values 'x,y,z'"
         forced_mirror_mean = torch.tensor(vals, dtype=torch.float32, device=device)
 
-    # Per-Gaussian mirror flag (bool [N]) loaded from the checkpoint, or None
-    # when absent (legacy black-painted checkpoints fall back to a color test).
+    # Per-Gaussian mirror flag (bool [N]) loaded from the checkpoint. None for
+    # the synthetic test-data path (no mirrors).
     mirror_flag = None
 
     if args.ckpt is None:
@@ -372,10 +374,11 @@ def main(local_rank: int, world_rank, world_size: int, args):
             sh0.append(ckpt["sh0"])
             shN.append(ckpt["shN"])
             n = ckpt["means"].shape[0]
-            if "mirror" in ckpt:
-                mirror.append(ckpt["mirror"].to(device).bool().reshape(-1))
-            else:
-                mirror.append(torch.zeros(n, dtype=torch.bool, device=device))
+            assert "mirror" in ckpt, (
+                f"checkpoint {ckpt_path} has no 'mirror' flag; mark mirrors with "
+                "add_reflection.py (or create_scene)."
+            )
+            mirror.append(ckpt["mirror"].to(device).bool().reshape(-1))
         means = torch.cat(means, dim=0)
         quats = torch.cat(quats, dim=0)
         scales = torch.cat(scales, dim=0)
@@ -384,11 +387,8 @@ def main(local_rank: int, world_rank, world_size: int, args):
         shN = torch.cat(shN, dim=0)
         colors = torch.cat([sh0, shN], dim=-2)
         sh_degree = int(math.sqrt(colors.shape[-2]) - 1)
-        mirror = torch.cat(mirror, dim=0)
-        if mirror.any():
-            mirror_flag = mirror
-            print(f"Loaded mirror flag: {int(mirror.sum())} / {len(mirror)} Gaussians")
-        print("Number of Gaussians:", len(means))
+        mirror_flag = torch.cat(mirror, dim=0)
+        print(f"Number of Gaussians: {len(means)} (mirror: {int(mirror_flag.sum())})")
 
     # --- Cached scene-static reflection data ----------------------------
     # mirror_cache[0]: dict with keys:
@@ -409,16 +409,13 @@ def main(local_rank: int, world_rank, world_size: int, args):
         if mirror_cache[0] is not None:
             return
 
-        # Prefer the explicit per-Gaussian mirror flag from the checkpoint.
-        # Fall back to the legacy "fully black DC" test for old checkpoints.
+        # Mirror Gaussians come from the explicit per-Gaussian flag.
         if mirror_flag is not None:
             is_mirror_gauss = mirror_flag
         else:
-            if sh_degree is not None:
-                dc = colors[:, 0, :] * _SH_C0 + 0.5
-            else:
-                dc = colors[:, 0, :]
-            is_mirror_gauss = dc.max(dim=-1).values < _MIRROR_THRESHOLD
+            is_mirror_gauss = torch.zeros(
+                means.shape[0], dtype=torch.bool, device=device
+            )
 
         calculated_origin = means[is_mirror_gauss].mean(dim=0)
         print("Calculated mirror mean:", calculated_origin.tolist())
@@ -435,10 +432,10 @@ def main(local_rank: int, world_rank, world_size: int, args):
             is_mirror_gauss.to(means.dtype).unsqueeze(-1).repeat(1, 3).contiguous()
         )
 
-        # Runtime black-out of mirror Gaussians for the main render. The
-        # checkpoint keeps their original color; here we set the DC term so
-        # RGB = C0*sh0 + 0.5 = 0 and zero the higher-order SH, reproducing the
-        # old baked-black look without destroying the on-disk data.
+        # Runtime black-out of mirror Gaussians for the main render so the
+        # additive reflection composite works: set the DC term so
+        # RGB = C0*sh0 + 0.5 = 0 and zero the higher-order SH. The checkpoint
+        # keeps the original color (the flag is the source of truth).
         colors_display = colors.clone()
         if sh_degree is not None:
             colors_display[is_mirror_gauss, 0, :] = -0.5 / _SH_C0
