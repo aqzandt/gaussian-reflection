@@ -1,0 +1,10 @@
+.*
+!.gitignore
+old
+convert/data
+**/__pycache__
+*.blend1
+*.ckpt
+*.pt
+scenes
+cornell_scene
